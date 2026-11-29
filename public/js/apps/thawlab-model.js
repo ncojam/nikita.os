@@ -50,7 +50,22 @@ function flipRaw(t, k) {
   return { cancel, total, intro, blend: t.bl || 0, se };
 }
 
-export const ptsPerSec = (t, tm) => tm && tm.cancel > 0 ? t.s / (tm.cancel / FPS) : 0;
+// Для наземных трюков total задаёт игрок. Момент Display приходит из QB.
+// Он не участвует в расчёте воздушного комбо и ничего не говорит об олли.
+export function groundTiming(t, total) {
+  if (t.c !== "manual" && t.c !== "grind") return null;
+  const scoreAt = t.ground?.events?.score ?? null;
+  const afterScore = scoreAt == null || scoreAt > total ? null : total - scoreAt;
+  return { ground: true, total, scoreAt, afterScore };
+}
+
+export function ptsPerSec(t, tm) {
+  if (tm?.ground) {
+    return Number.isFinite(t.s) && tm.total > 0 && !(tm.scoreAt > tm.total)
+      ? t.s * FPS / tm.total : null;
+  }
+  return tm && tm.cancel > 0 ? t.s / (tm.cancel / FPS) : 0;
+}
 
 /* ---------- рейтинг трика: формула посетителя ----------
  * Переменные: s — очки, lock — неотменяемые кадры, tail — хвост, total — вся анимация,
@@ -83,7 +98,13 @@ export function compileRating(src) {
   const M = RATING_FUNCS.map(f => Math[f]);
   return (t, tm, N = 10, B = 20000) => {
     if (!tm) return null;
-    const v = fn(t.s, tm.cancel, tm.total - tm.cancel, tm.total, ptsPerSec(t, tm), tm.blend, tm.intro || 0, t.sp ? 1 : 0, N, B, ...M);
+    const pps = ptsPerSec(t, tm);
+    if (pps == null) return null;
+    const lock = tm.ground ? tm.total : tm.cancel;
+    const tail = tm.ground ? tm.afterScore ?? NaN : tm.total - tm.cancel;
+    const blend = tm.ground ? NaN : tm.blend;
+    const intro = tm.ground ? NaN : tm.intro || 0;
+    const v = fn(t.s, lock, tail, tm.total, pps, blend, intro, t.sp ? 1 : 0, N, B, ...M);
     return Number.isFinite(v) ? v : null;
   };
 }

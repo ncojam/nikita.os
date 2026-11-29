@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import re
 import zlib
 from collections import Counter
 from pathlib import Path
@@ -17,10 +18,48 @@ def qb_key(name):
     return zlib.crc32(name.lower().encode("latin-1")) ^ 0xFFFFFFFF
 
 
-def build(report, base_catalog):
+def backwards_aliases(scripts_dir):
+    call = re.compile(
+        r'^BackwardsGrind\s+(?:\{\s+)?Grind\s*=\s*(\w+|#"0x[\da-f]{8}")\s*(?:\})?\s*endscript\s*$',
+        re.IGNORECASE,
+    )
+    aliases = {}
+    for script in scripts_dir.glob("*.txt"):
+        match = call.fullmatch(script.read_text(encoding="utf-8"))
+        if match:
+            key = script.stem
+            if key.startswith("__0x"):
+                key = f'#"0x{key[4:-1]}"'
+            aliases[key.lower()] = [match[1]]
+    return aliases
+
+
+def manual_events(script, params, display_wait):
+    flags = set(params.get("positional", []))
+    if script.lower() == "manual":
+        if flags & {'#"0x2bae6d29"', '#"0x62b5b081"', "SkipInitAnim"}:
+            return {}
+        delay = 13 if "CheckCheese" in flags and "IsExtra" not in flags else display_wait
+        if params.get("ExtraWaitPercent"):
+            return {"beforeAnimCheck": delay}
+        events = {"score": delay}
+        if not flags & {"IsExtra", "IsSpecial"}:
+            events["nextManual"] = delay
+        return events
+
+    if not params.get("Anim") or flags & {"NoDisplay", "RotateY"}:
+        return {}
+    # ManualLink waits 5 frames and usually MANUAL_DISPLAY_WAIT before Display.
+    delay = 5 if '#"0x62b5b081"' in flags else 5 + display_wait
+    delay += 18 * len(flags & {'#"0x65565bf6"', '#"0x9c6c50f2"'})
+    return {"score": delay}
+
+
+def build(report, base_catalog, script_aliases=None):
     grind = report["grind"]
     calls = {key.lower(): row for key, row in grind["directGrindCalls"].items()}
     aliases = {key.lower(): targets for key, targets in grind["scriptAliases"].items()}
+    aliases.update(script_aliases or {})
 
     def resolve(script, visited=frozenset()):
         key = script.lower() if script else ""
@@ -92,7 +131,6 @@ def build(report, base_catalog):
 
     manual = report["manual"]
     manuals = []
-    basic_ids = {"Trick_Manual", "Trick_NoseManual"}
     manual_ids = {
         qb_key(row["id"]): row["id"]
         for row in base_catalog["tricks"] if row["c"] == "manual"
@@ -119,10 +157,10 @@ def build(report, base_catalog):
             ground["flatland"] = True
         if "Friction" in params:
             ground["friction"] = params["Friction"]
-        if key in basic_ids:
-            ground["events"] = {"nextManual": 13, "score": 13}
-        if key == '#"0xf17feb36"':
-            ground["events"] = {"score": manual["scriptConstants"]["MANUAL_DISPLAY_WAIT"]}
+        if key != "Trick_Vehicle_Manual":
+            events = manual_events(entry["script"], params, manual["scriptConstants"]["MANUAL_DISPLAY_WAIT"])
+            if events:
+                ground["events"] = events
         row["ground"] = ground
         manuals.append(row)
 
@@ -131,6 +169,7 @@ def build(report, base_catalog):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--grind-scripts", type=Path, help="Disassembled grindscripts.scripts directory")
     parser.add_argument("report", type=Path)
     parser.add_argument(
         "--output", type=Path,
@@ -139,7 +178,7 @@ def main():
     args = parser.parse_args()
     report = json.loads(args.report.read_text(encoding="utf-8"))
     base_catalog = json.loads((CATALOG_DIR / "tricks.json").read_text(encoding="utf-8"))
-    result = build(report, base_catalog)
+    result = build(report, base_catalog, backwards_aliases(args.grind_scripts) if args.grind_scripts else None)
     # One entry per line makes the generated catalog easy to diff.
     groups = []
     for name, rows in result.items():
