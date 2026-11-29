@@ -1533,6 +1533,10 @@ select.tl-input option { background: #15151b; }
 .tl-seg.tail { background: repeating-linear-gradient(45deg, rgba(255,255,255,0.22) 0 4px, rgba(255,255,255,0.08) 4px 8px); }
 .tl-blend { position: absolute; top: -3px; bottom: -3px; width: 2px; background: #ffc59e; border-radius: 1px; }
 .tl-blend.inline { position: static; display: inline-block; height: 12px; vertical-align: -2px; }
+.tl-event { position: absolute; top: -2px; bottom: -2px; width: 2px; border-radius: 1px; background: #75d7ae; }
+.tl-mbar .tl-event { top: -1px; bottom: -1px; }
+.tl-event.inline { position: static; display: inline-block; height: 12px; }
+.tl-an-stage[hidden], .tl-an-ctrl[hidden] { display: none; }
 .tl-h { margin: 8px 0 0; font-size: 14px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 
 .tl-totals { display: flex; gap: 8px; flex-wrap: wrap; }
