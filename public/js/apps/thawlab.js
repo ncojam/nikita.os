@@ -13,11 +13,21 @@ import {
  *     Пока это макет: манекен появится, когда расшифруем ключевые кадры .ska;
  *   • «Сет» — арсенал по вкладкам (флипы / грэбы / спешлы) + сборщик комбо и отчёт .md.
  *     Трик перетаскивается строкой из таблицы в окно сета (или кнопкой ＋).
- * Данные — /apps/thawlab/tricks.json: только числа (очки, кадры), без файлов игры.
+ * Данные — /apps/thawlab/tricks.json и ground.json: параметры из скриптов и анимаций.
  * Модель и пересчёт под стат — thawlab-model.js. Состояние посетителя — store("thawlab.*").
  */
 const DATA_URL = "/apps/thawlab/tricks.json";
-const CAT = { flip: "Флип", grab: "Грэб", manual: "Мэнюал", other: "Другое" };
+const GROUND_URL = "/apps/thawlab/ground.json";
+const CAT = { flip: "Флип", grab: "Грэб", grind: "Грайнд", manual: "Мэнюал", other: "Другое" };
+const GROUND_EVENT = {
+  score: "Показ очков",
+  nextManual: "Проверка очереди мэнюалов",
+  grindRelease: "Подключение GrindRelease",
+};
+const DIRECTION = {
+  Up: "↑", Down: "↓", Left: "←", Right: "→",
+  UpRight: "↗", DownRight: "↘", UpLeft: "↖", DownLeft: "↙",
+};
 const BAR_MAX = 120;   // шкала полосок в таблице, кадров (длиннее — обрезаем со стрелкой)
 const DRAG_TYPE = "application/x-thawlab-trick";
 
@@ -33,7 +43,7 @@ const SET_TABS = [["flip", "🛹 Флипы"], ["grab", "✋ Грэбы"], ["spe
 let data = null;
 const S = {
   tab: "tricks", stat: 1.3, sos: true,
-  q: "", cat: "all", specials: true, timedOnly: true, hidden: false,
+  q: "", cat: "all", specials: true, timedOnly: false, hidden: false,
   sort: "rating", dir: -1,
   formula: RATING_PRESETS[0][1], showFormula: false, N: 10, B: 20000,
   compare: [], combo: [], arsenal: { flip: [], grab: [], special: [] },
@@ -63,9 +73,21 @@ let animWin = null, animRender = null;
 
 async function ensureData() {
   if (data) return;
-  const r = await fetch(DATA_URL, { cache: "no-cache" });
-  if (!r.ok) throw new Error("HTTP " + r.status);
-  data = await r.json();
+  const [air, ground] = await Promise.all([DATA_URL, GROUND_URL].map(async url => {
+    const r = await fetch(url, { cache: "no-cache" });
+    if (!r.ok) throw new Error(url + " · HTTP " + r.status);
+    return r.json();
+  }));
+  const manuals = new Map(ground.manuals.map(t => [t.id, t]));
+  const knownIds = new Set(air.tricks.map(t => t.id));
+  data = {
+    meta: air.meta,
+    tricks: [
+      ...air.tricks.map(t => manuals.has(t.id) ? { ...t, ground: manuals.get(t.id).ground } : t),
+      ...ground.manuals.filter(t => !knownIds.has(t.id)),
+      ...ground.grinds,
+    ],
+  };
   setBaseStat(data.meta.stat);
   const ar = load("arsenal", null) || {};
   Object.assign(S, {
@@ -165,7 +187,7 @@ const COLS = [
   ["name", "Трик", t => label(t)],
   ["cat", "Тип", t => CAT[t.c]],
   ["s", "Очки", t => t.s],
-  ["total", "Время", (t, m) => m?.total],
+  ["total", "Время / события", (t, m) => m?.total],
   ["cancel", "Неотм.", (t, m) => m?.cancel],
   ["tail", "Хвост", (t, m) => m ? m.total - m.cancel : null],
   ["pps", "Очки/с", (t, m) => m ? ptsPerSec(t, m) : null],
@@ -176,7 +198,7 @@ function renderTricks() {
   const wrap = el("div", { className: "tl-pane fill" });
   const search = el("input", { type: "text", className: "tl-input", placeholder: "Поиск по названию…", value: S.q });
   const cat = el("select", { className: "tl-input" },
-    ...[["all", "Все типы"], ["flip", "Флипы"], ["grab", "Грэбы"], ["manual", "Мэнюалы"], ["other", "Другое"]]
+    ...[["all", "Все типы"], ["flip", "Флипы"], ["grab", "Грэбы"], ["grind", "Грайнды"], ["manual", "Мэнюалы"], ["other", "Другое"]]
       .map(([v, n]) => el("option", { value: v, textContent: n, selected: S.cat === v })));
   const sp = el("input", { type: "checkbox", checked: S.specials });
   const timed = el("input", { type: "checkbox", checked: S.timedOnly });
@@ -190,10 +212,11 @@ function renderTricks() {
     const q = S.q.trim().toLowerCase();
     rows = rows.filter(({ t, m }) =>
       (!q || label(t).toLowerCase().includes(q)) && (S.cat === "all" || t.c === S.cat) &&
-      (S.specials || !t.sp) && (!S.timedOnly || m) && (S.hidden || !t.h));
+      (S.specials || !t.sp) && (!S.timedOnly || m || t.ground?.events) && (S.hidden || !t.h));
     const col = COLS.find(c => c[0] === S.sort) || COLS[7];
     rows.sort((a, b) => {
       const x = col[2](a.t, a.m), y = col[2](b.t, b.m);
+      if (x == null && y == null) return label(a.t).localeCompare(label(b.t));
       if (x == null) return 1; if (y == null) return -1;
       return (typeof x === "string" ? x.localeCompare(y) : x - y) * S.dir;
     });
@@ -220,7 +243,7 @@ function renderTricks() {
     el("label", { className: "tl-check", title: "Трики, которые есть в файлах игры, но ниоткуда не выдаются игроку (в меню их не найти)" },
       hid, el("span", { textContent: "скрытые" })), count, fBtn));
   if (S.showFormula) wrap.append(formulaPanel(draw));
-  wrap.append(el("div", { className: "tl-hint", textContent: "Полоска — вся анимация на общей шкале (120 кадров = 2 с): синее нельзя прервать, штриховка — хвост, который отменяет следующий трик. Клик по трику — окно анимации (↑/↓ листают), строку можно перетащить в окно «Сет»." }),
+  wrap.append(el("div", { className: "tl-hint", textContent: "Шкала 120 кадров. Синий участок — неотменяемая часть, штриховка — хвост. Зелёные отметки — события скрипта мэнюала или грайнда. Клик по строке открывает детали (↑/↓ листают)." }),
     table);
   draw();
   return wrap;
@@ -262,6 +285,8 @@ function trickRow(t, m) {
   if (t.sp) name.append(el("span", { className: "tl-tag sp", textContent: "спешл", title: "Нужна полная шкала спешла" }));
   if (t.h) name.append(el("span", { className: "tl-tag hid", textContent: "скрыт", title: "Есть в файлах игры, но ниоткуда не выдаётся — в меню триков его нет" }));
   if (UTILITY[t.n]) name.append(el("span", { className: "tl-tag ut", textContent: "🔧 польза", title: UTILITY[t.n] }));
+  if (t.ground?.flatland) name.append(el("span", { className: "tl-tag", textContent: "flatland" }));
+  if (t.ground?.tap) name.append(el("span", { className: "tl-tag", textContent: "grind tap" }));
   const notes = [];
   if (t.hold) notes.push("держится, пока зажата кнопка");
   if (t.p2) notes.push("две анимации подряд");
@@ -276,9 +301,9 @@ function trickRow(t, m) {
   add.disabled = !slot || !m;
   add.onclick = e => { e.stopPropagation(); if (inAr) dropFromArsenal(t.id); else addToArsenal(t); };
 
-  const r = el("tr", { className: (m ? "" : "tl-dim") + (S.current === t.id ? " cur" : ""), draggable: !!slot && !!m },
+  const r = el("tr", { className: (m || t.ground ? "" : "tl-dim") + (S.current === t.id ? " cur" : ""), draggable: !!slot && !!m },
     name, el("td", { textContent: CAT[t.c] }), el("td", { className: "num", textContent: int(t.s) }),
-    el("td", { className: "bar" }, miniBar(m)),
+    el("td", { className: "bar" }, miniBar(t, m)),
     el("td", { className: "num", textContent: fr(m?.cancel) }),
     el("td", { className: "num", textContent: m ? fr(m.total - m.cancel) : "—" }),
     el("td", { className: "num", textContent: m ? int(ptsPerSec(t, m)) : "—" }),
@@ -291,8 +316,24 @@ function trickRow(t, m) {
 }
 const fmtRating = v => v == null ? "—" : Math.abs(v) >= 100 ? int(v) : fr(v);
 
-function miniBar(m) {
+function groundMarkers(track, events, max) {
+  const frames = new Map([[0, ["Вход"]]]);
+  for (const [key, frame] of Object.entries(events)) {
+    if (!frames.has(frame)) frames.set(frame, []);
+    frames.get(frame).push(GROUND_EVENT[key]);
+  }
+  const tips = [];
+  for (const [frame, names] of frames) {
+    const tip = `${fr(frame)} кадр · ${names.join(" / ")}`;
+    track.append(el("i", { className: "tl-event", style: `left:${Math.min(frame / max, 1) * 100}%`, title: tip }));
+    tips.push(tip);
+  }
+  track.title = tips.join("\n");
+}
+
+function miniBar(t, m) {
   const b = el("div", { className: "tl-mbar" });
+  if (t.ground?.events) groundMarkers(b, t.ground.events, BAR_MAX);
   if (!m) return b;
   const pc = f => Math.min(f, BAR_MAX) / BAR_MAX * 100 + "%";
   if (m.intro) b.append(el("i", { className: "intro", style: `left:0;width:${pc(m.intro)}` }));
@@ -320,12 +361,15 @@ function step(d) {
 
 /* ---------- 📊 сравнение ---------- */
 function timeline(items) {
-  const max = Math.max(30, ...items.map(({ m }) => m ? m.total + m.blend : 0));
+  const max = Math.max(30, ...items.map(({ t, m }) => Math.max(
+    m ? m.total + m.blend : 0, ...Object.values(t.ground?.events || {}),
+  )));
   const scale = el("div", { className: "tl-scale" });
   for (let f = 0; f <= max; f += max > 120 ? 30 : 10)
     scale.append(el("span", { textContent: f, style: `left:${f / max * 100}%` }));
   const rows = items.map(({ t, m, extra }) => {
     const track = el("div", { className: "tl-track" });
+    if (t.ground?.events) groundMarkers(track, t.ground.events, max);
     if (m) {
       const seg = (from, len, cls, tip) => track.append(el("div", { className: "tl-seg " + cls, title: tip,
         style: `left:${from / max * 100}%;width:${Math.max(len, 0) / max * 100}%` }));
@@ -337,7 +381,9 @@ function timeline(items) {
     }
     return el("div", { className: "tl-tlrow" },
       el("div", { className: "tl-tlname", title: label(t) }, el("b", { textContent: label(t) }),
-        el("span", { className: "tl-muted", textContent: m ? ` ${int(t.s)} очк · ${fr(m.cancel)} кадр · ${int(ptsPerSec(t, m))} оч/с` : " тайминг не определён" })),
+        el("span", { className: "tl-muted", textContent: m
+          ? ` ${int(t.s)} очк · ${fr(m.cancel)} кадр · ${int(ptsPerSec(t, m))} оч/с`
+          : ` ${int(t.s)} очк · ${t.ground?.events ? "события скрипта" : "тайминг не определён"}` })),
       track, extra || el("span"));
   });
   return el("div", { className: "tl-timeline" }, el("div", { className: "tl-tlrow head" }, el("span"), scale, el("span")), ...rows);
@@ -349,14 +395,16 @@ function renderCompare() {
     el("span", { className: "tl-seg intro" }), "вступление ",
     el("span", { className: "tl-seg lock" }), "неотменяемо ",
     el("span", { className: "tl-seg tail" }), "хвост (отменяется следующим триком) ",
-    el("span", { className: "tl-blend inline" }), "где глаз видит переход");
+    el("span", { className: "tl-blend inline" }), "где глаз видит переход",
+    el("span", { className: "tl-event inline" }), "событие скрипта");
 
   const items = S.compare.map(byId).filter(Boolean).map(t => {
     const rm = el("button", { className: "tl-mini", textContent: "✕", title: "Убрать" });
     rm.onclick = () => { toggle(S.compare, t.id); save("compare", S.compare); renderTab(); };
-    const sim = el("button", { className: "tl-mini" + (S.similarOf === t.id ? " on" : ""), textContent: "≈", title: "Похожие по времени" });
+    const m = tm(t);
+    const sim = el("button", { className: "tl-mini" + (S.similarOf === t.id ? " on" : ""), textContent: "≈", title: "Похожие по времени", disabled: !m });
     sim.onclick = () => { S.similarOf = S.similarOf === t.id ? null : t.id; renderTab(); };
-    return { t, m: tm(t), extra: el("span", { className: "tl-acts" }, sim, rm) };
+    return { t, m, extra: el("span", { className: "tl-acts" }, sim, rm) };
   });
 
   wrap.append(el("div", { className: "tl-hint", textContent: "Добавляй трики кнопкой ⇄ в таблице. Кнопка ≈ ищет трики с почти таким же временем — и показывает, какой из них даёт больше очков." }), legend);
@@ -408,18 +456,39 @@ function openAnim(id) {
       spd.onchange = () => { t0 = performance.now() - pos / +spd.value / FPS * 1000; speed = +spd.value; };
       let pos = 0, m = null;
 
-      c.append(el("div", { className: "tl-an-top" }, up, down, title), stage,
-        el("div", { className: "tl-an-ctrl" }, play, spd, time), track, facts,
-        el("div", { className: "tl-hint", textContent: "Пока макет: манекен оживёт, когда расшифруем ключевые кадры .ska. Анимации будут браться из файлов твоей копии игры (личная папка, на сервер не уходят)." }));
+      const controls = el("div", { className: "tl-an-ctrl" }, play, spd, time);
+      const hint = el("div", { className: "tl-hint" });
+      c.append(el("div", { className: "tl-an-top" }, up, down, title), stage, controls, track, facts, hint);
+      const fact = (k, v) => facts.append(el("div", {}, el("span", { textContent: k }), el("b", { textContent: v })));
 
       animRender = () => {
         const t = byId(S.current);
         if (!t) return;
         m = tm(t);
+        const { ground = {} } = t;
+        const onGround = t.c === "grind" || t.c === "manual";
         title.replaceChildren(el("b", { textContent: t.n }), t.v ? el("span", { className: "tl-var", textContent: t.v }) : "");
-        w.setTitle("Анимация: " + t.n);
+        w.setTitle(onGround ? label(t) : "Анимация: " + t.n);
         track.replaceChildren();
+        track.removeAttribute("title");
         facts.replaceChildren();
+        stage.hidden = controls.hidden = onGround;
+        track.hidden = onGround && !ground.events;
+        hint.textContent = onGround
+          ? "Отметки показывают ожидания в стандартной ветке скрипта. Длительность удержания зависит от игрока и баланса."
+          : "Пока макет: манекен оживёт, когда расшифруем ключевые кадры .ska. Анимации будут браться из файлов твоей копии игры (личная папка, на сервер не уходят).";
+        if (onGround) {
+          fact("Базовые очки", int(t.s));
+          if (ground.events) {
+            groundMarkers(track, ground.events, FPS);
+            track.title = `0–${FPS} кадр\n${track.title}`;
+            for (const [key, frame] of Object.entries(ground.events)) fact(GROUND_EVENT[key], `${fr(frame)} кадр`);
+          }
+          if (ground.tap) fact("Ввод Grind Tap", ground.tap.map(dir => `${DIRECTION[dir] ?? dir}, △, △`).join(" / "));
+          if (ground.tweak?.length) fact("GrindTweak", ground.tweak.map(fr).join(" / "));
+          if (ground.friction != null) fact("Friction", fr(ground.friction));
+          return;
+        }
         if (!m) { facts.append(el("div", { className: "tl-muted", textContent: "Тайминг не определён" })); return; }
         const seg = (from, len, cls) => track.append(el("div", { className: "tl-seg " + cls,
           style: `left:${from / m.total * 100}%;width:${Math.max(len, 0) / m.total * 100}%` }));
@@ -427,7 +496,6 @@ function openAnim(id) {
         seg(m.intro || 0, m.cancel - (m.intro || 0), "lock");
         seg(m.cancel, m.total - m.cancel, "tail");
         track.append(head);
-        const fact = (k, v) => facts.append(el("div", {}, el("span", { textContent: k }), el("b", { textContent: v })));
         fact("Очки", int(t.s));
         fact("Неотменяемо", `${fr(m.cancel)} кадр · ${sec(m.cancel)}`);
         fact("Хвост", `${fr(m.total - m.cancel)} кадр`);
@@ -665,6 +733,19 @@ WaitAnimWhilstChecking               ← хвост анимации, котор
 <p><b>Грэбы</b> (<code>grabtrick</code>): анимацию нельзя бросить раньше 60% (WaitPercent; с ForceInit — до конца),
 дальше грэб держится, пока зажата кнопка, и копит очки. Стат флипов на грэбы не влияет, вход — 0,3 с.</p>
 
+<h2>Мэнюалы и грайнды</h2>
+<p>Зелёные отметки показывают события QB-скрипта. Длительность удержания и самое раннее олли пока не измерены.
+<code>GrindTweak</code> — параметр скрипта, формула очков за удержание ещё неизвестна.</p>
+<ul>
+<li><b>Manual и Nose Manual:</b> обычная ветка ждёт 13 кадров перед проверкой очереди мэнюалов и показом очков.
+Для Hot Rod в стандартной ветке ожидание до показа очков составляет 25 кадров. Скрипт применяет параметр трения раньше, если это разрешено режимом.</li>
+<li><b>Грайнды:</b> на обычном входе <code>GrindRelease</code> подключается после 15 кадров ожидания, затем скрипт ждёт ещё кадр до показа очков.
+Для Grind Tap базу обычно заменяют на 400, для спешл-грайнда — на 1 250. Выбор варианта зависит от входа на рейл.</li>
+<li><b>Grind Tap:</b> с включённой способностью <code>extragrind</code> на FS 50-50 можно проверить переход в FS Salad по →, △, △.
+<code>GrindRelease</code> на этой шкале относится к отдельному переходу с рейла.</li>
+<li><b>Шаффл:</b> ранняя ветка выхода с рейла проверяет повторный вход в течение 15 кадров. При выполнении условий игра даёт бонус +100.</li>
+</ul>
+
 <h2>Рейтинг</h2>
 <p>Итог комбо = <b>сумма очков × множитель</b>, а множитель растёт на 1 с каждым триком. Поэтому трик, вставленный в комбо,
 где уже множитель N и сумма B, добавляет к итогу <code>s·(N+1) + B</code>: свои очки, умноженные на новый множитель,
@@ -704,7 +785,8 @@ The McTwist 900 (10 000 очк, 54,6 кадра) даёт ≈143 тыс. в се
 <li>Действует ли стат флипов на спешлы (The 900).</li>
 <li>Сколько очков трик теряет при повторе в комбо — сейчас стоит предположение 100/75/50/25/10%.</li>
 <li>Когда у грэба срабатывает Trickslack (условие в скрипте пока не расшифровано).</li>
-<li>Мэнюалы, лип-трики, вращения и бонусы — ещё не разобраны.</li>
+<li>Тайминг олли и смены наземного трика, очки за удержание и влияние шаффла на баланс.</li>
+<li>Лип-трики, вращения и бонусы — ещё не разобраны.</li>
 </ul>
 
 <h2>Откуда данные</h2>
